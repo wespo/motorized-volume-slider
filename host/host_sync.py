@@ -1,86 +1,140 @@
-import platform
-import subprocess
+"""Keep the OS master volume and the motorized Pico slider in sync.
+
+Run with:  uv run host_sync.py
+Close MicroPico's connection in VS Code first; only one program can own the port.
+"""
+
+import argparse
 import threading
 import time
+
 import serial
 import serial.tools.list_ports
 
-OS_TYPE = platform.system()  # 'Linux' or 'Darwin' (macOS)
+from audio import default_backend
 
-# --- Audio Backend Setup ---
-if OS_TYPE == "Linux":
-    import pulsectl
-    pulse = pulsectl.Pulse('pico-volume-slider')
+PICO_VID = 0x2E8A
+POLL_INTERVAL_S = 0.02  # 50 Hz OS-volume polling (cheap with CoreAudio)
+USER_HOLD_S = 0.5       # After the last slider report, don't push OS changes back
 
-    def get_os_volume():
-        sink = pulse.get_sink_by_name(pulse.server_info().default_sink_name)
-        return int(round(pulse.volume_get_all_chans(sink) * 100))
 
-    def set_os_volume(vol_percent):
-        sink = pulse.get_sink_by_name(pulse.server_info().default_sink_name)
-        pulse.volume_set_all_chans(sink, vol_percent / 100.0)
+class VolumeSync:
+    """Echo-free sync logic, independent of serial and audio details.
 
-elif OS_TYPE == "Darwin":  # macOS
-    def get_os_volume():
-        cmd = "osascript -e 'output volume of (get volume settings)'"
-        res = subprocess.check_output(cmd, shell=True).decode().strip()
-        return int(res)
+    - Slider -> OS: only the newest slider value is applied each tick, so a
+      fast slide never builds a backlog.
+    - OS -> slider: an OS change is sent only if it was not caused by us
+      (we record the read-back value after every set) and the user has not
+      touched the slider in the last USER_HOLD_S seconds.
+    """
 
-    def set_os_volume(vol_percent):
-        subprocess.run(
-            ["osascript", "-e", f"set volume output volume {vol_percent}"],
-            stdout=subprocess.DEVNULL
-        )
-else:
-    raise RuntimeError(f"Unsupported OS: {OS_TYPE}")
+    def __init__(self, audio, send, clock=time.monotonic):
+        self.audio = audio
+        self.send = send
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._pending = None
+        self._last_slider_rx = float("-inf")
+        self.known_os = None
+        self._unsynced = False  # OS changed while the user held the slider
 
-# --- Auto-Find Pico Serial Port ---
+    def start(self):
+        self.known_os = self.audio.get()
+        self.send(self.known_os)
+
+    def on_slider(self, vol):
+        """Called from the serial reader thread."""
+        with self._lock:
+            self._pending = vol
+            self._last_slider_rx = self.clock()
+
+    def tick(self):
+        with self._lock:
+            pending, self._pending = self._pending, None
+            last_rx = self._last_slider_rx
+        if pending is not None:
+            self.audio.set(pending)
+            self.known_os = self.audio.get()  # devices may quantize; remember what stuck
+            return
+        current = self.audio.get()
+        if current != self.known_os:
+            self.known_os = current
+            self._unsynced = True
+        if self._unsynced and self.clock() - last_rx > USER_HOLD_S:
+            self._unsynced = False
+            self.send(current)
+
+
 def find_pico_port():
     for port in serial.tools.list_ports.comports():
-        # Raspberry Pi VID is 0x2E8A
-        if port.vid == 0x2E8A or "ACM" in port.device or "usbmodem" in port.device:
+        if port.vid == PICO_VID:
             return port.device
     return None
 
-port_name = find_pico_port()
-if not port_name:
-    print("Pico not found. Check USB connection.")
-    exit(1)
 
-ser = serial.Serial(port_name, 115200, timeout=0.05)
-print(f"Connected to Pico on {port_name} ({OS_TYPE})")
-
-# Flag to prevent feedback loops when Pico updates the OS
-ignore_next_os_change = False
-
-def serial_listen_thread():
-    global ignore_next_os_change
-    while True:
-        if ser.in_waiting:
-            try:
-                line = ser.readline().decode('utf-8').strip()
+def reader(ser, sync, stop, verbose):
+    buf = b""
+    try:
+        while not stop.is_set():
+            buf += ser.read(ser.in_waiting or 1)
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode("utf-8", "replace").strip()
                 if line.isdigit():
-                    pico_vol = max(0, min(100, int(line)))
-                    ignore_next_os_change = True
-                    set_os_volume(pico_vol)
-            except Exception:
-                pass
-        time.sleep(0.01)
+                    sync.on_slider(max(0, min(100, int(line))))
+                elif line and verbose:
+                    print(f"pico: {line}")
+    except (serial.SerialException, OSError):
+        pass
+    finally:
+        stop.set()
 
-threading.Thread(target=serial_listen_thread, daemon=True).start()
 
-last_os_vol = get_os_volume()
-ser.write(f"{last_os_vol}\n".encode('utf-8'))  # Sync slider on startup
+def run_session(port, audio, verbose):
+    with serial.Serial(port, 115200, timeout=0.1) as ser:
+        print(f"Connected to Pico on {port}")
 
-try:
-    while True:
-        current_os_vol = get_os_volume()
-        if current_os_vol != last_os_vol:
-            if ignore_next_os_change:
-                ignore_next_os_change = False
-            else:
-                ser.write(f"{current_os_vol}\n".encode('utf-8'))
-            last_os_vol = current_os_vol
-        time.sleep(0.05)  # 20Hz polling
-except KeyboardInterrupt:
-    ser.close()
+        def send(vol):
+            if verbose:
+                print(f"-> slider {vol}")
+            ser.write(f"{vol}\n".encode())
+
+        sync = VolumeSync(audio, send)
+        stop = threading.Event()
+        threading.Thread(target=reader, args=(ser, sync, stop, verbose), daemon=True).start()
+        sync.start()
+        while not stop.is_set():
+            sync.tick()
+            time.sleep(POLL_INTERVAL_S)
+    print("Pico disconnected.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--port", help="serial port (default: auto-detect Pico by USB VID)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="log traffic")
+    args = parser.parse_args()
+
+    audio = default_backend()
+    waiting = False
+    try:
+        while True:
+            port = args.port or find_pico_port()
+            if not port:
+                if not waiting:
+                    print("Waiting for Pico...")
+                    waiting = True
+                time.sleep(1)
+                continue
+            waiting = False
+            try:
+                run_session(port, audio, args.verbose)
+            except serial.SerialException as e:
+                print(f"Serial error: {e}  (is MicroPico still connected in VS Code?)")
+                time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

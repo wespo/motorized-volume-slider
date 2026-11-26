@@ -1,141 +1,184 @@
-import machine
-import select
+# Motorized volume slider firmware (Raspberry Pi Pico 2 W, MicroPython).
+#
+# Serial protocol over USB CDC, newline-delimited ASCII:
+#   Host -> Pico: "0".."100"   move the fader to this volume
+#   Pico -> Host: "0".."100"   the user moved the fader to this volume
+#   Pico -> Host: "#..."       diagnostic message; the host ignores these
+#
+# States:
+#   IDLE    motor coasting, fader at rest; watching for a hand on the knob
+#   MOVING  driving toward a host-commanded target
+#   MANUAL  a hand is moving the fader; motor coasts and we stream positions
+
 import sys
 import time
+import select
+import machine
+from config import *
 
-# ==========================================
-# 1. PIN CONFIGURATION
-# ==========================================
-# Slide Potentiometer Wiper -> GP26 (ADC0, Physical Pin 31)
-POT_ADC = machine.ADC(26)
+IDLE, MOVING, MANUAL = 0, 1, 2
 
-# DRV8833 H-Bridge Pins
-AIN1 = machine.PWM(machine.Pin(16))     # Physical Pin 21
-AIN2 = machine.PWM(machine.Pin(17))     # Physical Pin 22
-SLP = machine.Pin(18, machine.Pin.OUT)  # Physical Pin 24 (nSLEEP)
+adc = machine.ADC(PIN_POT_ADC)
+ain1 = machine.PWM(machine.Pin(PIN_AIN1), freq=PWM_FREQ, duty_u16=0)
+ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
+nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
 
-AIN1.freq(20000)  # 20 kHz PWM avoids audible motor whine
-AIN2.freq(20000)
-SLP.value(1)      # Enable DRV8833 driver
-
-# ==========================================
-# 2. PID & CONTROL PARAMETERS
-# ==========================================
-KP = 0.008           # Proportional gain (tune if sluggish or oscillating)
-KI = 0.0002          # Integral gain (helps overcome static friction)
-KD = 0.002           # Derivative gain (dampens overshoot)
-
-DEADBAND = 12        # Minimum PWM % needed to overcome motor static friction
-TOLERANCE_ADC = 600  # ~1% of 65535; stops motor when close enough to target
 MAX_DUTY = 65535
+ADC_SPAN = max(1, ADC_MAX - ADC_MIN)
 
-# ==========================================
-# 3. STATE VARIABLES
-# ==========================================
-integral = 0.0
-last_error = 0.0
-target_adc = POT_ADC.read_u16()
-motor_active = False
-manual_override_until = 0
 
-last_sent_vol = -1
-last_tx_time = 0
-
-# Non-blocking USB Serial listener
-poll = select.poll()
-poll.register(sys.stdin, select.POLLIN)
-
-# ==========================================
-# 4. HELPER FUNCTIONS
-# ==========================================
-def read_smoothed_adc(samples=8):
-    """Averages multiple ADC reads to reduce electrical noise from the motor."""
+def read_pos(samples=8):
+    """Average several ADC reads to reduce motor/PWM noise."""
     total = 0
     for _ in range(samples):
-        total += POT_ADC.read_u16()
+        total += adc.read_u16()
     return total // samples
 
-def coast_motor():
-    """Lets the fader move freely when the user grabs it by hand."""
-    global motor_active
-    AIN1.duty_u16(0)
-    AIN2.duty_u16(0)
-    motor_active = False
 
-def drive_motor(pid_output):
-    """Drives DRV8833 using slow-decay (brake) PWM for crisp stops."""
-    global motor_active
+def adc_to_vol(pos):
+    vol = round((pos - ADC_MIN) * 100 / ADC_SPAN)
+    return max(0, min(100, vol))
 
-    # Stop and coast once within target tolerance so user can easily grab the knob
-    if abs(pid_output) < DEADBAND:
-        coast_motor()
-        return
 
-    motor_active = True
+def vol_to_adc(vol):
+    return ADC_MIN + (vol * ADC_SPAN) // 100
 
-    # Clamp output between DEADBAND and 100%
-    power_pct = min(max(abs(pid_output), DEADBAND), 100.0)
-    speed_u16 = int((power_pct / 100.0) * MAX_DUTY)
 
-    # Slow-decay mode: hold one pin HIGH (MAX_DUTY) and pulse the other
-    inv_speed = MAX_DUTY - speed_u16
+def coast():
+    ain1.duty_u16(0)
+    ain2.duty_u16(0)
 
-    if pid_output > 0:
-        AIN1.duty_u16(MAX_DUTY)
-        AIN2.duty_u16(inv_speed)
+
+def drive(pid_out):
+    """Slow-decay (brake) PWM. pid_out is signed %duty; magnitude is clamped
+    to [DEADBAND, 100] so the motor never stalls just short of the target."""
+    power = min(max(abs(pid_out), DEADBAND), 100)
+    off = MAX_DUTY - int(power * MAX_DUTY / 100)
+    # DRV8833: IN1=1, IN2=PWM -> forward with brake on the PWM-high phase.
+    if pid_out * MOTOR_DIRECTION > 0:
+        ain1.duty_u16(MAX_DUTY)
+        ain2.duty_u16(off)
     else:
-        AIN1.duty_u16(inv_speed)
-        AIN2.duty_u16(MAX_DUTY)
+        ain1.duty_u16(off)
+        ain2.duty_u16(MAX_DUTY)
 
-# ==========================================
-# 5. MAIN CONTROL LOOP (100 Hz)
-# ==========================================
-while True:
-    now = time.ticks_ms()
-    current_adc = read_smoothed_adc()
-    current_vol = int(round((current_adc / 65535.0) * 100))
 
-    # --- A. Check for New Target Volume from PC ---
-    if poll.poll(0):
-        line = sys.stdin.readline().strip()
-        if line.isdigit():
-            new_vol = max(0, min(100, int(line)))
-            target_adc = int((new_vol / 100.0) * 65535)
-            integral = 0.0
-            manual_override_until = 0  # Cancel manual pause when PC commands move
-            motor_active = True
+class Slider:
+    def __init__(self):
+        now = time.ticks_ms()
+        self.state = IDLE
+        self.pos = read_pos()
+        self.rest_pos = self.pos
+        self.settle_until = now
+        self.target = self.pos
+        self.move_start = now
+        self.integral = 0.0
+        self.last_error = 0.0
+        self.motion_pos = self.pos
+        self.motion_ms = now
+        self.last_sent_vol = -1
+        self.last_tx_ms = now
 
-    # --- B. Detect Manual User Grab ---
-    # If the motor is resting (not active) and the fader moves significantly,
-    # a human is moving it. Pause motor control briefly so it doesn't fight back.
-    error = target_adc - current_adc
-    if not motor_active and abs(error) > (TOLERANCE_ADC * 2):
-        manual_override_until = time.ticks_add(now, 400)
+    # ---- transitions ----
+    def command(self, vol, now):
+        if self.state == MANUAL:
+            return  # the user's hand wins; the host stops sending while we stream
+        self.target = vol_to_adc(vol)
+        self.integral = 0.0
+        self.last_error = float(self.target - self.pos)  # no derivative kick
+        self.move_start = now
+        self.state = MOVING
 
-    # --- C. Run PID or Yield to User ---
-    if time.ticks_diff(manual_override_until, now) > 0:
-        # User is actively sliding the pot: keep motor off and update target to follow hand
-        coast_motor()
-        target_adc = current_adc
-        integral = 0.0
-        last_error = 0.0
+    def stop(self, now):
+        coast()
+        self.state = IDLE
+        self.settle_until = time.ticks_add(now, SETTLE_MS)
+        self.rest_pos = self.pos
 
-        # Send updated volume back to PC (throttled to every 40ms)
-        if current_vol != last_sent_vol and time.ticks_diff(now, last_tx_time) > 40:
-            print(current_vol)
-            last_sent_vol = current_vol
-            last_tx_time = now
-    else:
-        # Normal PID tracking toward PC target
-        if abs(error) <= TOLERANCE_ADC:
-            coast_motor()
-            integral = 0.0
-            last_error = 0.0
+    # ---- per-tick update ----
+    def update(self, now):
+        self.pos = read_pos()
+        if self.state == MOVING:
+            self._moving(now)
+        elif self.state == MANUAL:
+            self._manual(now)
         else:
-            integral = max(-15000.0, min(15000.0, integral + error))
-            derivative = error - last_error
-            pid_out = (KP * error) + (KI * integral) + (KD * derivative)
-            drive_motor(pid_out)
-            last_error = error
+            self._idle(now)
 
-    time.sleep_ms(10)
+    def _moving(self, now):
+        error = self.target - self.pos
+        if abs(error) <= TOLERANCE_ADC:
+            self.stop(now)
+        elif time.ticks_diff(now, self.move_start) > MOVE_TIMEOUT_MS:
+            self.stop(now)
+            print("#timeout target=%d pos=%d" % (self.target, self.pos))
+        else:
+            self.integral = max(-15000.0, min(15000.0, self.integral + error))
+            derivative = error - self.last_error
+            self.last_error = error
+            drive(KP * error + KI * self.integral + KD * derivative)
+
+    def _idle(self, now):
+        if time.ticks_diff(self.settle_until, now) > 0:
+            self.rest_pos = self.pos  # still coasting to a stop after a move
+        elif abs(self.pos - self.rest_pos) > GRAB_THRESHOLD_ADC:
+            self.state = MANUAL
+            self.motion_pos = self.pos
+            self.motion_ms = now
+            self._report(now, force=False)
+
+    def _manual(self, now):
+        if abs(self.pos - self.motion_pos) > MOVE_NOISE_ADC:
+            self.motion_pos = self.pos
+            self.motion_ms = now
+        if time.ticks_diff(now, self.motion_ms) > GRAB_RELEASE_MS:
+            self._report(now, force=True)  # make sure the final position is sent
+            self.state = IDLE
+            self.rest_pos = self.pos
+            self.settle_until = now
+        else:
+            self._report(now, force=False)
+
+    def _report(self, now, force):
+        vol = adc_to_vol(self.pos)
+        if vol == self.last_sent_vol:
+            return
+        if force or time.ticks_diff(now, self.last_tx_ms) >= TX_INTERVAL_MS:
+            print(vol)
+            self.last_sent_vol = vol
+            self.last_tx_ms = now
+
+
+def main():
+    poll = select.poll()
+    poll.register(sys.stdin, select.POLLIN)
+    rx = ""
+    slider = Slider()
+    nsleep.value(1)
+    print("#ready")
+
+    while True:
+        now = time.ticks_ms()
+
+        # Non-blocking line reader: never waits on a partial line.
+        for _ in range(32):
+            if not poll.poll(0):
+                break
+            ch = sys.stdin.read(1)
+            if ch in "\r\n":
+                if rx.isdigit():
+                    slider.command(max(0, min(100, int(rx))), now)
+                rx = ""
+            elif len(rx) < 8:
+                rx += ch
+
+        slider.update(now)
+        time.sleep_ms(10)
+
+
+try:
+    main()
+finally:
+    # Runs on Ctrl-C / MicroPico "Stop" / any crash: never leave the motor powered.
+    coast()
+    nsleep.value(0)

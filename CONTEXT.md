@@ -1,19 +1,25 @@
 # Motorized Hardware Volume Slider — Project Context & Architecture
 
 ## 1. Project Overview & Design Decisions
-* **Goal:** Build a bi-directional, motorized desktop hardware volume slider that stays synchronized with the host operating system's master volume.
-* **Why USB Serial (CDC) instead of Standard HID:** Standard USB HID Consumer Control (`0xE9` Volume Up / `0xEA` Volume Down) only supports relative volume steps and does not provide host-to-device volume feedback. To support absolute slider positioning and motor synchronization when the OS volume changes externally (e.g., via keyboard/mouse), this system uses bi-directional USB Serial (`115200` baud) paired with a lightweight Python companion daemon on the host machine.
-* **Target Host Operating Systems:** Linux (PulseAudio / PipeWire via `pulsectl`) and macOS (CoreAudio via `osascript`). Windows is out of scope.
-* **Microcontroller & Firmware:** Raspberry Pi Pico 2 W running MicroPython.
-* **Motor Driver:** TI DRV8833 dual H-Bridge breakout board.
+* **Goal:** A bi-directional, motorized desktop volume slider that stays synchronized with the host OS master volume.
+* **Why USB Serial (CDC) instead of HID:** HID Consumer Control (`0xE9`/`0xEA`) only sends relative volume steps and gives no host-to-device feedback. Absolute positioning plus motor sync needs a bi-directional channel, so the Pico speaks newline-delimited ASCII over USB CDC to a small host daemon.
+* **Hosts:** macOS (CoreAudio via `ctypes`) and Linux (PulseAudio / PipeWire via `pulsectl`, untested). Windows is out of scope.
+* **MCU:** Raspberry Pi Pico 2 W (RP2350) running MicroPython 1.29.
+* **Fader:** PROFADER MVA4-1101, labeled `UNC-B10K-10V` — 10 kΩ **linear (B)** track, **10 V** motor. No touch-sense track assumed (software grab detection).
+* **Motor driver:** TI DRV8833 dual H-bridge breakout, powered from an external supply.
 
 ---
 
 ## 2. Repository Structure
-* `firmware/main.py` — MicroPython script to flash onto the Raspberry Pi Pico 2 W. Handles ADC sampling, PID control loop, DRV8833 slow-decay PWM driving, manual-grab detection, and serial I/O.
-* `host/host_sync.py` — Cross-platform Python companion script for Linux and macOS. Auto-discovers the Pico serial port (`VID: 0x2E8A`), monitors OS master volume, and syncs values with the Pico.
-* `host/requirements.txt` — Python dependencies for the host daemon (`pyserial`, and `pulsectl` on Linux).
-* `CONTEXT.md` — This architectural specification and handoff document.
+* `firmware/` — uploaded to the Pico by MicroPico (`micropico.syncFolder`).
+  * `main.py` — runs at boot: ADC sampling, PID, DRV8833 slow-decay PWM, grab detection, serial I/O.
+  * `config.py` — pins, calibration, and tuning constants shared by both scripts.
+  * `bringup.py` — hardware bring-up: pot calibration, motor direction check, deadband sweep.
+* `host/` — uv project for the host daemon.
+  * `host_sync.py` — serial link, auto-reconnect, and the echo-free `VolumeSync` logic.
+  * `audio.py` — OS volume backends (`MacAudio`, `PulseAudio`).
+  * `tests/` — pytest unit tests for the sync logic (no hardware needed).
+* `.micropico`, `.vscode/settings.json` — MicroPico project marker and workspace settings.
 
 ---
 
@@ -22,54 +28,71 @@
 ### Slide Potentiometer (Linear Track)
 | Potentiometer Pin | Pico 2 W Pin | Physical Pin | Notes |
 | :--- | :--- | :--- | :--- |
-| **Track End 1 (100%)** | `3V3(OUT)` | Pin 36 | **3.3V max.** Do NOT connect to 5V or ADC will be damaged. |
-| **Wiper (Signal)** | `GP26` (`ADC0`) | Pin 31 | 16-bit scaled ADC read (`0`–`65535`). |
-| **Track End 2 (0%)** | `AGND` / `GND` | Pin 33 | Analog ground reference. |
+| **Track End 1 (100%)** | `3V3(OUT)` | Pin 36 | **3.3 V max.** Never connect to 5 V or VM. |
+| **Wiper (Signal)** | `GP26` (`ADC0`) | Pin 31 | `read_u16()` scaled 0–65535 (12-bit ADC). |
+| **Track End 2 (0%)** | `AGND` | Pin 33 | Analog ground reference. |
 
 ### DRV8833 H-Bridge Breakout Board
 | DRV8833 Pin | Connection | Pico Physical Pin | Notes |
 | :--- | :--- | :--- | :--- |
-| **`AIN1`** | `GP16` | Pin 21 | PWM Channel 1 (20 kHz) |
-| **`AIN2`** | `GP17` | Pin 22 | PWM Channel 2 (20 kHz) |
-| **`nSLEEP` (`SLP`)** | `GP18` | Pin 24 | Driven `HIGH` (`1`) to enable driver |
-| **`VM`** | External PSU | — | Motor supply voltage (typically 5V–10V per fader spec) |
-| **`GND`** | Common Ground | Any `GND` | Must share ground between Pico 2 W and motor PSU |
-| **`AOUT1` / `AOUT2`** | Fader Motor `+` / `-` | — | Swap wires or `AIN1`/`AIN2` pins if motor moves in reverse |
+| **`AIN1`** | `GP16` | Pin 21 | PWM 20 kHz |
+| **`AIN2`** | `GP17` | Pin 22 | PWM 20 kHz (same PWM slice as AIN1) |
+| **`nSLEEP` (`SLP`)** | `GP18` | Pin 24 | High only while firmware runs; pulled low on exit |
+| **`VM`** | External PSU | — | **≤ 10 V.** Motor is rated 10 V; DRV8833 absolute max is 10.8 V, so never use a 12 V supply. |
+| **`GND`** | Common Ground | Any `GND` | PSU ground must be tied to Pico ground |
+| **`AOUT1` / `AOUT2`** | Fader motor `+` / `-` | — | If reversed, set `MOTOR_DIRECTION = -1` in `config.py` |
 
 ---
 
-## 4. Control Logic & Protocol Details
+## 4. Control Logic & Protocol
 
-### Serial Protocol (`115200` baud, newline-delimited ASCII)
-* **Host -> Pico:** Sends integer string `"0"` through `"100"` followed by `\n` whenever the OS master volume changes externally (and once on startup).
-* **Pico -> Host:** Prints integer string `"0"` through `"100"` followed by `\n` (throttled to every `40ms`) when the user manually moves the fader.
+### Serial Protocol (USB CDC, newline-delimited ASCII)
+* **Host → Pico:** `"0"`–`"100"` when the OS volume changes externally, and once on connect.
+* **Pico → Host:** `"0"`–`"100"` while the user moves the fader (≥ 40 ms apart, final position always sent).
+* **Pico → Host:** lines starting with `#` are diagnostics (e.g. `#ready`, `#timeout ...`); the host ignores them.
+
+### Firmware State Machine (`main.py`)
+* **IDLE** — motor coasting. After a move, the fader gets `SETTLE_MS` to coast to rest, then its rest position is locked. Moving more than `GRAB_THRESHOLD_ADC` from rest means a hand grabbed it → **MANUAL**.
+* **MOVING** — PID toward the host target. Drive is clamped to at least `DEADBAND` % until within `TOLERANCE_ADC`, so the motor never gives up short of the target. If the target isn't reached within `MOVE_TIMEOUT_MS` (e.g. an end stop the pot can't reach, or no motor power) the motor coasts and `#timeout` is printed.
+* **MANUAL** — motor coasting, positions streamed to the host. Stays in MANUAL while the fader keeps moving; returns to IDLE after `GRAB_RELEASE_MS` without movement. Host commands are ignored in this state.
+* A `try/finally` coasts the motor and sleeps the driver whenever the program stops (Ctrl-C, MicroPico Stop, crash).
+* Volume maps linearly between calibrated `ADC_MIN` and `ADC_MAX`.
 
 ### DRV8833 Slow-Decay (Brake) PWM
-* Unlike enable/direction H-bridges, the DRV8833 uses two PWM inputs (`AIN1`, `AIN2`).
-* **Active Drive:** Uses **slow-decay mode** by holding one input `HIGH` (`65535`) and pulsing the opposite input with `65535 - speed_u16`. This provides dynamic braking on every PWM off-cycle, minimizing coasting and PID overshoot.
-* **Idle / Manual Touch:** Sets both `AIN1` and `AIN2` to `0` (coast mode) when within `TOLERANCE_ADC` or during manual override so the user feels minimal mechanical resistance.
+* Forward: `AIN1 = 1`, `AIN2 = PWM(65535 − speed)`; reverse mirrors it. The PWM-high phase is brake (both high), giving crisp stops.
+* Idle / manual: both inputs `0` (coast) so the knob moves freely by hand.
 
-### Manual Grab / Override Detection
-* Because not all motorized faders include a dedicated capacitive touch-sense track, `firmware/main.py` implements software grab detection:
-  1. When `motor_active` is `False` (fader is at rest at its target) and `abs(target_adc - current_adc)` exceeds `TOLERANCE_ADC * 2`, the firmware assumes a human grabbed the knob.
-  2. It triggers a `400ms` `manual_override_until` window, coasting the motor, continuously updating `target_adc` to track the user's hand, and streaming the new volume percentage to the host.
+### Host Sync (`host_sync.py`)
+* **Slider → OS:** the reader thread stores only the latest slider value; each 20 ms tick applies it. A fast slide never builds a backlog.
+* **OS → slider:** after every set, the host reads the volume back and remembers it, so its own changes (even on devices with coarse volume steps) are never echoed. External changes are held back while the user is sliding (`USER_HOLD_S` = 0.5 s) and delivered after release.
+* Auto-detects the Pico by USB VID `0x2E8A` and reconnects if it is unplugged.
 
 ---
 
-## 5. Setup & Tuning Notes for IDE Toolchain
+## 5. Setup, Bring-up & Tuning
 
-### Host Setup
+### Host
 ```bash
-pip install -r host/requirements.txt
-python3 host/host_sync.py
+cd host
+uv sync                      # create .venv with pyserial (+ pulsectl on Linux)
+uv run pytest                # sync-logic unit tests
+uv run host_sync.py -v       # run the daemon (disconnect MicroPico in VS Code first)
 ```
 
-### Key Tuning Constants (`firmware/main.py`)
-* `KP = 0.008`, `KI = 0.0002`, `KD = 0.002`: Baseline PID gains for a 10k linear motorized fader. Increase `KP` if movement is sluggish; increase `KD` if it oscillates around the target.
-* `DEADBAND = 12`: Minimum PWM duty percentage required to overcome static friction (stiction) in the fader belt/gears. Increase slightly (e.g., `15`–`20`) if the motor hums without moving on small adjustments.
-* `TOLERANCE_ADC = 600`: ~1% deadzone around target position (`65535` full scale) to prevent hunting/jitter.
+### Bring-up order
+1. **Pot only (no VM):** run `firmware/bringup.py` from MicroPico and slide end to end. Copy `ADC_MIN` / `ADC_MAX` into `config.py`.
+2. **Motor (VM connected, ≤ 10 V):** set `RUN_MOTOR_TESTS = True` in `bringup.py`. Fix `MOTOR_DIRECTION` if reported reversed; set `DEADBAND` from the sweep result.
+3. **Firmware:** upload `firmware/` (MicroPico "Upload project"), reset the Pico, then run the host daemon.
+
+### Key Tuning Constants (`firmware/config.py`)
+* `KP = 0.008`, `KI = 0.0002`, `KD = 0.002`: starting PID gains. Raise `KP` if sluggish; raise `KD` if it overshoots/oscillates.
+* `DEADBAND = 12`: minimum % duty that moves the fader; measure with `bringup.py`.
+* `TOLERANCE_ADC = 600`: ~1% arrival window.
+* `MOVE_TIMEOUT_MS = 1500`: stall protection; must exceed a full end-to-end travel time.
+* `GRAB_THRESHOLD_ADC = 1200`, `GRAB_RELEASE_MS = 400`, `SETTLE_MS = 150`: grab detection; raise the threshold if coasting overshoot triggers false grabs.
 
 ### Potential Next Enhancements
-1. **Logarithmic (Audio) Taper Mapping:** If the physical potentiometer is a log-taper (`10kA`) rather than linear (`10kB`), apply an exponential/logarithmic curve transform between `current_adc` and `0–100` volume percentage.
-2. **Hardware Touch-Sense Pin:** If the fader includes a capacitive touch pin, wire it to an available GPIO with a pull-down/touch check to immediately assert `coast_motor()` on touch instead of relying solely on position-error delta.
-3. **Auto-Start Service:** Package `host/host_sync.py` as a `systemd --user` service on Linux or a `launchd` `LaunchAgent` on macOS.
+1. **Grab during motion:** without touch sense, a hand grabbing the knob mid-move is fought until the move finishes or times out. Detecting stall/position error vs. expected velocity could catch it.
+2. **Hardware touch sense:** if the fader exposes a touch terminal, read it (capacitive, e.g. via a GPIO RC timing measurement) to coast immediately on touch.
+3. **Mute handling:** map OS mute to 0 / unmute when the fader moves up.
+4. **Auto-start:** `launchd` LaunchAgent on macOS, `systemd --user` unit on Linux.
