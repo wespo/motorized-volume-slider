@@ -1,0 +1,20 @@
+{
+    // MicroPico: only the firmware/ folder is uploaded to the Pico
+    "micropico.syncFolder": "firmware",
+    "micropico.openOnStart": true,
+
+    // MicroPython stubs for firmware/; the uv venv for host/
+    "python.languageServer": "Pylance",
+    "python.analysis.typeCheckingMode": "basic",
+    "python.analysis.diagnosticSeverityOverrides": {
+        "reportMissingModuleSource": "none"
+    },
+    "python.analysis.extraPaths": [
+        "~/.micropico-stubs/included",
+        "host"
+    ],
+    "python.defaultInterpreterPath": "${workspaceFolder}/host/.venv/bin/python",
+    "python.testing.pytestEnabled": true,
+    "python.testing.cwd": "${workspaceFolder}/host",
+    "python.testing.pytestArgs": ["tests"]
+}

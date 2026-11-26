@@ -1,2 +1,0 @@
-pyserial>=3.5
-pulsectl>=23.5.2; sys_platform == 'linux'
