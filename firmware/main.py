@@ -8,13 +8,17 @@
 # States:
 #   IDLE    motor coasting, fader at rest; watching for a hand on the knob
 #   MOVING  driving toward a host-commanded target
-#   MANUAL  a hand is moving the fader; motor coasts and we stream positions
+#   MANUAL  a hand is on / moving the fader; motor coasts and we stream positions
+#
+# A hand is detected by the touch-sense pin (if TOUCH_ENABLED) or, as a
+# fallback, by the fader moving away from where the motor left it.
 
 import sys
 import time
 import select
 import machine
 from config import *
+from touch import Touch
 
 IDLE, MOVING, MANUAL = 0, 1, 2
 
@@ -22,6 +26,7 @@ adc = machine.ADC(PIN_POT_ADC)
 ain1 = machine.PWM(machine.Pin(PIN_AIN1), freq=PWM_FREQ, duty_u16=0)
 ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
 nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
+touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US) if TOUCH_ENABLED else None
 
 MAX_DUTY = 65535
 ADC_SPAN = max(1, ADC_MAX - ADC_MIN)
@@ -76,6 +81,7 @@ class Slider:
         self.last_error = 0.0
         self.motion_pos = self.pos
         self.motion_ms = now
+        self.manual_by_touch = False
         self.last_sent_vol = -1
         self.last_tx_ms = now
 
@@ -95,19 +101,38 @@ class Slider:
         self.settle_until = time.ticks_add(now, SETTLE_MS)
         self.rest_pos = self.pos
 
+    def grab(self, now, by_touch, interrupted_move=False):
+        coast()
+        self.state = MANUAL
+        self.manual_by_touch = by_touch
+        self.motion_pos = self.pos
+        self.motion_ms = now
+        if interrupted_move:
+            # The host's target was never reached: wherever the user lets go
+            # becomes the new volume, so make sure the release reports it.
+            self.last_sent_vol = -1
+        elif by_touch:
+            # A touch alone isn't a change; only report once the fader moves.
+            self.last_sent_vol = adc_to_vol(self.pos)
+        else:
+            self._report(now, force=False)  # already moved past the threshold
+
     # ---- per-tick update ----
     def update(self, now):
         self.pos = read_pos()
+        touched = touch.update() if touch else False
         if self.state == MOVING:
-            self._moving(now)
+            self._moving(now, touched)
         elif self.state == MANUAL:
-            self._manual(now)
+            self._manual(now, touched)
         else:
-            self._idle(now)
+            self._idle(now, touched)
 
-    def _moving(self, now):
+    def _moving(self, now, touched):
         error = self.target - self.pos
-        if abs(error) <= TOLERANCE_ADC:
+        if touched:
+            self.grab(now, by_touch=True, interrupted_move=True)  # yield immediately
+        elif abs(error) <= TOLERANCE_ADC:
             self.stop(now)
         elif time.ticks_diff(now, self.move_start) > MOVE_TIMEOUT_MS:
             self.stop(now)
@@ -118,20 +143,23 @@ class Slider:
             self.last_error = error
             drive(KP * error + KI * self.integral + KD * derivative)
 
-    def _idle(self, now):
-        if time.ticks_diff(self.settle_until, now) > 0:
+    def _idle(self, now, touched):
+        if touched:
+            self.grab(now, by_touch=True)
+        elif time.ticks_diff(self.settle_until, now) > 0:
             self.rest_pos = self.pos  # still coasting to a stop after a move
         elif abs(self.pos - self.rest_pos) > GRAB_THRESHOLD_ADC:
-            self.state = MANUAL
-            self.motion_pos = self.pos
-            self.motion_ms = now
-            self._report(now, force=False)
+            self.grab(now, by_touch=False)  # fallback: moved without a detected touch
 
-    def _manual(self, now):
+    def _manual(self, now, touched):
         if abs(self.pos - self.motion_pos) > MOVE_NOISE_ADC:
             self.motion_pos = self.pos
             self.motion_ms = now
-        if time.ticks_diff(now, self.motion_ms) > GRAB_RELEASE_MS:
+        if self.manual_by_touch:
+            released = not touched
+        else:
+            released = time.ticks_diff(now, self.motion_ms) > GRAB_RELEASE_MS
+        if released:
             self._report(now, force=True)  # make sure the final position is sent
             self.state = IDLE
             self.rest_pos = self.pos

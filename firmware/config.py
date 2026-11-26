@@ -8,6 +8,11 @@ PIN_AIN2 = 17      # GP17, pin 22 -> DRV8833 AIN2
 PIN_NSLEEP = 18    # GP18, pin 24 -> DRV8833 nSLEEP
 PWM_FREQ = 20000   # 20 kHz: above hearing, below DRV8833's 250 kHz limit
 
+# Touch sense: fader T --[10k]-- GP19 (pin 25) --[1M]-- 3V3(OUT) (pin 36)
+PIN_TOUCH = 19
+TOUCH_ENABLED = False   # set True once TOUCH_THRESHOLD_US is calibrated with bringup.py
+TOUCH_THRESHOLD_US = 0  # rise time above this = finger on the knob
+
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
 MOTOR_DIRECTION = 1
 

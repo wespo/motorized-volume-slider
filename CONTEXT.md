@@ -5,7 +5,7 @@
 * **Why USB Serial (CDC) instead of HID:** HID Consumer Control (`0xE9`/`0xEA`) only sends relative volume steps and gives no host-to-device feedback. Absolute positioning plus motor sync needs a bi-directional channel, so the Pico speaks newline-delimited ASCII over USB CDC to a small host daemon.
 * **Hosts:** macOS (CoreAudio via `ctypes`) and Linux (PulseAudio / PipeWire via `pulsectl`, untested). Windows is out of scope.
 * **MCU:** Raspberry Pi Pico 2 W (RP2350) running MicroPython 1.29.
-* **Fader:** PROFADER MVA4-1101, labeled `UNC-B10K-10V` — 10 kΩ **linear (B)** track, **10 V** motor. No touch-sense track assumed (software grab detection).
+* **Fader:** PROFADER MVA4-1101, labeled `UNC-B10K-10V` — 10 kΩ **linear (B)** track, **10 V** motor, touch-sense terminal labeled `T`.
 * **Motor driver:** TI DRV8833 dual H-bridge breakout, powered from an external supply.
 
 ---
@@ -14,7 +14,8 @@
 * `firmware/` — uploaded to the Pico by MicroPico (`micropico.syncFolder`).
   * `main.py` — runs at boot: ADC sampling, PID, DRV8833 slow-decay PWM, grab detection, serial I/O.
   * `config.py` — pins, calibration, and tuning constants shared by both scripts.
-  * `bringup.py` — hardware bring-up: pot calibration, motor direction check, deadband sweep.
+  * `touch.py` — capacitive touch sense on the fader's `T` terminal (RC rise-time).
+  * `bringup.py` — hardware bring-up: pot and touch calibration, motor direction, deadband sweep, touch noise under drive.
 * `host/` — uv project for the host daemon.
   * `host_sync.py` — serial link, auto-reconnect, and the echo-free `VolumeSync` logic.
   * `audio.py` — OS volume backends (`MacAudio`, `PulseAudio`).
@@ -31,6 +32,14 @@
 | **Track End 1 (100%)** | `3V3(OUT)` | Pin 36 | **3.3 V max.** Never connect to 5 V or VM. |
 | **Wiper (Signal)** | `GP26` (`ADC0`) | Pin 31 | `read_u16()` scaled 0–65535 (12-bit ADC). |
 | **Track End 2 (0%)** | `AGND` | Pin 33 | Analog ground reference. |
+
+### Touch Sense (fader `T` terminal → metal knob/shaft)
+| Connection | Pico 2 W Pin | Physical Pin | Notes |
+| :--- | :--- | :--- | :--- |
+| Fader `T` via **10 kΩ** series resistor | `GP19` | Pin 25 | Series resistor protects the GPIO from ESD at the knob |
+| **1 MΩ** pull-up from `GP19` | `3V3(OUT)` | Pin 36 | Pull-**up**, not down: avoids RP2350 erratum E9 (weak pull-downs can latch near 2 V) |
+
+Measured as RC rise time (`firmware/touch.py`): ~20 µs untouched, roughly 100 µs with a finger. Calibrate with `bringup.py`, then set `TOUCH_THRESHOLD_US` and `TOUCH_ENABLED = True`.
 
 ### DRV8833 H-Bridge Breakout Board
 | DRV8833 Pin | Connection | Pico Physical Pin | Notes |
@@ -52,9 +61,9 @@
 * **Pico → Host:** lines starting with `#` are diagnostics (e.g. `#ready`, `#timeout ...`); the host ignores them.
 
 ### Firmware State Machine (`main.py`)
-* **IDLE** — motor coasting. After a move, the fader gets `SETTLE_MS` to coast to rest, then its rest position is locked. Moving more than `GRAB_THRESHOLD_ADC` from rest means a hand grabbed it → **MANUAL**.
-* **MOVING** — PID toward the host target. Drive is clamped to at least `DEADBAND` % until within `TOLERANCE_ADC`, so the motor never gives up short of the target. If the target isn't reached within `MOVE_TIMEOUT_MS` (e.g. an end stop the pot can't reach, or no motor power) the motor coasts and `#timeout` is printed.
-* **MANUAL** — motor coasting, positions streamed to the host. Stays in MANUAL while the fader keeps moving; returns to IDLE after `GRAB_RELEASE_MS` without movement. Host commands are ignored in this state.
+* **IDLE** — motor coasting. A touch (if `TOUCH_ENABLED`) → **MANUAL**. Fallback without touch: after a move the fader gets `SETTLE_MS` to coast to rest, then moving more than `GRAB_THRESHOLD_ADC` from rest → **MANUAL**.
+* **MOVING** — PID toward the host target. A touch aborts the move immediately (→ **MANUAL**); wherever the user releases becomes the new volume. Drive is clamped to at least `DEADBAND` % until within `TOLERANCE_ADC`, so the motor never gives up short of the target. If the target isn't reached within `MOVE_TIMEOUT_MS` (e.g. an end stop the pot can't reach, or no motor power) the motor coasts and `#timeout` is printed.
+* **MANUAL** — motor coasting, positions streamed to the host. Entered by touch: ends when the touch is released (a touch without movement sends nothing). Entered by movement: ends after `GRAB_RELEASE_MS` without movement. Host commands are ignored in this state.
 * A `try/finally` coasts the motor and sleeps the driver whenever the program stops (Ctrl-C, MicroPico Stop, crash).
 * Volume maps linearly between calibrated `ADC_MIN` and `ADC_MAX`.
 
@@ -80,7 +89,7 @@ uv run host_sync.py -v       # run the daemon (disconnect MicroPico in VS Code f
 ```
 
 ### Bring-up order
-1. **Pot only (no VM):** run `firmware/bringup.py` from MicroPico and slide end to end. Copy `ADC_MIN` / `ADC_MAX` into `config.py`.
+1. **Pot + touch (no VM):** run `firmware/bringup.py` from MicroPico; slide end to end, then follow the hands-off / touch prompts. Copy `ADC_MIN` / `ADC_MAX` and `TOUCH_THRESHOLD_US` into `config.py`; set `TOUCH_ENABLED = True`.
 2. **Motor (VM connected, ≤ 10 V):** set `RUN_MOTOR_TESTS = True` in `bringup.py`. Fix `MOTOR_DIRECTION` if reported reversed; set `DEADBAND` from the sweep result.
 3. **Firmware:** upload `firmware/` (MicroPico "Upload project"), reset the Pico, then run the host daemon.
 
@@ -92,7 +101,6 @@ uv run host_sync.py -v       # run the daemon (disconnect MicroPico in VS Code f
 * `GRAB_THRESHOLD_ADC = 1200`, `GRAB_RELEASE_MS = 400`, `SETTLE_MS = 150`: grab detection; raise the threshold if coasting overshoot triggers false grabs.
 
 ### Potential Next Enhancements
-1. **Grab during motion:** without touch sense, a hand grabbing the knob mid-move is fought until the move finishes or times out. Detecting stall/position error vs. expected velocity could catch it.
-2. **Hardware touch sense:** if the fader exposes a touch terminal, read it (capacitive, e.g. via a GPIO RC timing measurement) to coast immediately on touch.
-3. **Mute handling:** map OS mute to 0 / unmute when the fader moves up.
-4. **Auto-start:** `launchd` LaunchAgent on macOS, `systemd --user` unit on Linux.
+1. **PIO touch measurement:** if software timing proves too noisy, move the RC rise-time measurement into an RP2 PIO state machine for cycle-accurate counts.
+2. **Mute handling:** map OS mute to 0 / unmute when the fader moves up.
+3. **Auto-start:** `launchd` LaunchAgent on macOS, `systemd --user` unit on Linux.
