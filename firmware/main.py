@@ -28,6 +28,10 @@ ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
 nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
 touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US) if TOUCH_ENABLED else None
 
+# Pico W boards: WL_GPIO1 high puts the SMPS in PWM mode instead of power-save.
+# Measured ~40% lower ADC noise on the pot.
+machine.Pin("WL_GPIO1", machine.Pin.OUT, value=1)
+
 MAX_DUTY = 65535
 ADC_SPAN = max(1, ADC_MAX - ADC_MIN)
 

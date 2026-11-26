@@ -30,6 +30,7 @@ ain1 = machine.PWM(machine.Pin(PIN_AIN1), freq=PWM_FREQ, duty_u16=0)
 ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
 nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
 touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US)
+machine.Pin("WL_GPIO1", machine.Pin.OUT, value=1)  # SMPS PWM mode: lower ADC noise, as in main.py
 
 
 def read_pos(samples=16):

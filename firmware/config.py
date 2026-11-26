@@ -16,11 +16,12 @@ TOUCH_THRESHOLD_US = 0  # rise time above this = finger on the knob
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
 MOTOR_DIRECTION = 1
 
-# ---- Pot calibration (raw read_u16 values at the physical track ends) ----
-# Measure with bringup.py and paste the results here. These defaults assume a
-# perfect pot; real tracks rarely reach exactly 0 / 65535.
-ADC_MIN = 0
-ADC_MAX = 65535
+# ---- Pot calibration (raw read_u16 values mapped to 0% and 100%) ----
+# Measured with bringup.py (2026-11-26): track ends read 3 and 65535, with
+# ~65400-65535 at the top stop. Set slightly inside the ends so the motor can
+# always reach 0% and 100%; the last ~0.3% of travel at each end clamps.
+ADC_MIN = 200
+ADC_MAX = 65300
 
 # ---- Motion control ----
 KP = 0.008             # %duty per ADC count of error
