@@ -223,9 +223,16 @@ class Slider:
             self._report(now, force=False)
 
     def _report(self, now, force):
+        """Send the fader's volume. force bypasses the rate limit only."""
         vol = adc_to_vol(self.pos)
         if vol == self.last_sent_vol:
             return
+        if self.last_sent_vol >= 0:
+            # Hysteresis: a fader resting on a 21/22 boundary must not flicker.
+            # Require moving past the midpoint by VOL_HYSTERESIS percent.
+            exact = (self.pos - ADC_MIN) * 100 / ADC_SPAN
+            if 0 < vol < 100 and abs(exact - self.last_sent_vol) < 0.5 + VOL_HYSTERESIS:
+                return
         if force or time.ticks_diff(now, self.last_tx_ms) >= TX_INTERVAL_MS:
             print(vol)
             self.last_sent_vol = vol

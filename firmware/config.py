@@ -1,7 +1,7 @@
 # Shared hardware configuration for main.py and bringup.py.
 # Fader: PROFADER MVA4-1101 (UNC-B10K-10V): 10k linear track, 10 V motor.
 
-DEBUG = True  # print '#...' state-change diagnostics over serial (host ignores them)
+DEBUG = False  # True: print '#...' state-change diagnostics over serial (host ignores them)
 
 # ---- Pins (GPIO numbers, physical pin in comments) ----
 PIN_POT_ADC = 26   # GP26 / ADC0, pin 31. Track ends to 3V3(OUT) pin 36 and AGND pin 33.
@@ -45,3 +45,4 @@ MOVE_NOISE_ADC = 250       # Changes smaller than this are treated as ADC noise
 GRAB_RELEASE_MS = 400      # Hand is "released" after the fader is still this long
 SETTLE_MS = 150            # After a motor stop, let the fader settle before arming grab detection
 TX_INTERVAL_MS = 40        # Minimum interval between volume reports to the host
+VOL_HYSTERESIS = 0.3       # Report a new volume only 0.3% past the rounding midpoint (no 21/22 flicker)

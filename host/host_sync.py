@@ -18,6 +18,11 @@ POLL_INTERVAL_S = 0.02  # 50 Hz OS-volume polling (cheap with CoreAudio)
 USER_HOLD_S = 0.5       # After the last slider report, don't push OS changes back
 
 
+def log(msg):
+    """Timestamped, unbuffered: readable in the LaunchAgent log file."""
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + msg, flush=True)
+
+
 class VolumeSync:
     """Echo-free sync logic, independent of serial and audio details.
 
@@ -82,12 +87,12 @@ def reader(ser, sync, stop, verbose):
                 line = raw.decode("utf-8", "replace").strip()
                 if line.isdigit():
                     if verbose:
-                        print(f"<- slider {line}")
+                        log(f"<- slider {line}")
                     sync.on_slider(max(0, min(100, int(line))))
                 elif line.startswith(">>>"):
-                    print("WARNING: Pico is at the REPL prompt, not running main.py. Restart host_sync.")
+                    log("WARNING: Pico is at the REPL prompt, not running main.py. Restart host_sync.")
                 elif line and verbose:
-                    print(f"pico: {line}")
+                    log(f"pico: {line}")
     except (serial.SerialException, OSError):
         pass
     finally:
@@ -114,16 +119,18 @@ def start_firmware(ser, timeout_s=3.0):
 
 
 def run_session(port, audio, verbose):
-    with serial.Serial(port, 115200, timeout=0.1) as ser:
-        print(f"Connected to Pico on {port}")
+    # exclusive: macOS otherwise lets MicroPico/mpremote/a second copy of this
+    # script open the port too, and their traffic collides silently.
+    with serial.Serial(port, 115200, timeout=0.1, exclusive=True) as ser:
+        log(f"Connected to Pico on {port}")
         if start_firmware(ser):
-            print("Firmware running.")
+            log("Firmware running.")
         else:
-            print("WARNING: no '#ready' from the Pico. Is the slider firmware (main.py) on the board?")
+            log("WARNING: no '#ready' from the Pico. Is the slider firmware (main.py) on the board?")
 
         def send(vol):
             if verbose:
-                print(f"-> slider {vol}")
+                log(f"-> slider {vol}")
             ser.write(f"{vol}\n".encode())
 
         sync = VolumeSync(audio, send)
@@ -133,7 +140,7 @@ def run_session(port, audio, verbose):
         while not stop.is_set():
             sync.tick()
             time.sleep(POLL_INTERVAL_S)
-    print("Pico disconnected.")
+    log("Pico disconnected.")
 
 
 def main():
@@ -149,7 +156,7 @@ def main():
             port = args.port or find_pico_port()
             if not port:
                 if not waiting:
-                    print("Waiting for Pico...")
+                    log("Waiting for Pico...")
                     waiting = True
                 time.sleep(1)
                 continue
@@ -157,8 +164,8 @@ def main():
             try:
                 run_session(port, audio, args.verbose)
             except serial.SerialException as e:
-                print(f"Serial error: {e}  (is MicroPico still connected in VS Code?)")
-                time.sleep(2)
+                log(f"Serial error: {e}  (port in use? MicroPico, mpremote, or the LaunchAgent)")
+                time.sleep(5)
     except KeyboardInterrupt:
         pass
 

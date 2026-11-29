@@ -76,6 +76,13 @@ Measured as RC rise time (`firmware/touch.py`): ~20 µs untouched, roughly 100 �
 * **Slider → OS:** the reader thread stores only the latest slider value; each 20 ms tick applies it. A fast slide never builds a backlog.
 * **OS → slider:** after every set, the host reads the volume back and remembers it, so its own changes (even on devices with coarse volume steps) are never echoed. External changes are held back while the user is sliding (`USER_HOLD_S` = 0.5 s) and delivered after release.
 * Auto-detects the Pico by USB VID `0x2E8A` and reconnects if it is unplugged.
+* On connect, restarts the firmware (Ctrl-C, Ctrl-B, Ctrl-D → soft reboot runs `main.py`) and waits for `#ready`, since MicroPico/mpremote leave the board at the REPL.
+* Opens the port with an exclusive (advisory `flock`) lock: a second `host_sync.py` is refused; tools that don't lock (mpremote) are not.
+* Firmware reports use **hysteresis** (`VOL_HYSTERESIS`, 0.3%): a new volume is sent only once the fader is past the rounding midpoint, so a resting fader can't flicker between two values.
+
+### macOS LaunchAgent (`scripts/`)
+* `setup.sh` — one-time setup on a Mac (uv, host venv, tests, mpremote; optional `--upload-firmware`, `--enable-agent`). Refuses to upload if another program holds the port.
+* `slider-agent.sh enable|disable|restart|status|logs` — LaunchAgent `local.motorized-volume-slider`, runs `host/.venv/bin/python -u host/host_sync.py` with `KeepAlive`, log at `~/Library/Logs/motorized-volume-slider.log`.
 
 ---
 
@@ -108,4 +115,5 @@ Measured on the PROFADER at VM = 9.1 V (2026-11-29): full-travel moves ~150–20
 ### Potential Next Enhancements
 1. **PIO touch measurement:** if software timing proves too noisy, move the RC rise-time measurement into an RP2 PIO state machine for cycle-accurate counts.
 2. **Mute handling:** map OS mute to 0 / unmute when the fader moves up.
-3. **Auto-start:** `launchd` LaunchAgent on macOS, `systemd --user` unit on Linux.
+3. **Auto-start on Linux:** a `systemd --user` unit (macOS is done: `scripts/slider-agent.sh`).
+4. **Conductive knob:** Proto-pasta conductive PLA knob bonded to the metal shaft (conductive paint/glue or a set screw); re-run the touch test afterwards.
