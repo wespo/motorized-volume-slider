@@ -62,7 +62,8 @@ Measured as RC rise time (`firmware/touch.py`): ~20 µs untouched, roughly 100 �
 
 ### Firmware State Machine (`main.py`)
 * **IDLE** — motor coasting. A touch (if `TOUCH_ENABLED`) → **MANUAL**. Fallback without touch: after a move the fader gets `SETTLE_MS` to coast to rest, then moving more than `GRAB_THRESHOLD_ADC` from rest → **MANUAL**.
-* **MOVING** — PID toward the host target. A touch aborts the move immediately (→ **MANUAL**); wherever the user releases becomes the new volume. Drive is clamped to at least `DEADBAND` % until within `TOLERANCE_ADC`, so the motor never gives up short of the target. If the target isn't reached within `MOVE_TIMEOUT_MS` (e.g. an end stop the pot can't reach, or no motor power) the motor coasts and `#timeout` is printed.
+* **MOVING** — PID toward the host target. A touch aborts the move immediately (→ **MANUAL**); wherever the user releases becomes the new volume. Drive is clamped to at least `DEADBAND` % (plus a **breakaway boost** that ramps up while the fader is driven but not moving), so the motor never gives up short of the target. Arrival requires being within `TOLERANCE_ADC` **and** slower than `STOP_SPEED_ADC` → **BRAKING**. If the target isn't reached within `MOVE_TIMEOUT_MS` (e.g. no motor power) the motor coasts and `#timeout` is printed.
+* **BRAKING** — both DRV8833 inputs high (motor shorted) for `BRAKE_MS`, then coast → **IDLE**; if the brake left it outside the window, back to **MOVING**. Without this, fast moves coasted up to 10% past the target.
 * **MANUAL** — motor coasting, positions streamed to the host. Entered by touch: ends when the touch is released (a touch without movement sends nothing). Entered by movement: ends after `GRAB_RELEASE_MS` without movement. Host commands are ignored in this state.
 * A `try/finally` coasts the motor and sleeps the driver whenever the program stops (Ctrl-C, MicroPico Stop, crash).
 * Volume maps linearly between calibrated `ADC_MIN` and `ADC_MAX`.
@@ -94,8 +95,12 @@ uv run host_sync.py -v       # run the daemon (disconnect MicroPico in VS Code f
 3. **Firmware:** upload `firmware/` (MicroPico "Upload project"), reset the Pico, then run the host daemon.
 
 ### Key Tuning Constants (`firmware/config.py`)
-* `KP = 0.008`, `KI = 0.0002`, `KD = 0.002`: starting PID gains. Raise `KP` if sluggish; raise `KD` if it overshoots/oscillates.
-* `DEADBAND = 12`: minimum % duty that moves the fader; measure with `bringup.py`.
+Measured on the PROFADER at VM = 9.1 V (2026-11-29): full-travel moves ~150–200 ms, 1–5% moves ~75–300 ms, all settling within 1%.
+* `MOTOR_DIRECTION = -1`: this build's motor wiring is reversed relative to the pot.
+* `KP = 0.008`, `KI = 0.0002`, `KD = 0.012`: PID gains. `KD` was raised from 0.002 to stop overshoot (the fader is fast and light). Raise `KP` if sluggish; raise `KD` if it overshoots.
+* `DEADBAND = 15`: minimum % duty (fader starts moving at ~12% in `bringup.py`).
+* `STALL_SPEED_ADC = 40`, `BOOST_STEP = 2`, `BOOST_MAX = 50`: breakaway boost for static friction on small moves.
+* `STOP_SPEED_ADC = 200`, `BRAKE_MS = 40`: arrival speed limit and short-brake duration.
 * `TOLERANCE_ADC = 600`: ~1% arrival window.
 * `MOVE_TIMEOUT_MS = 1500`: stall protection; must exceed a full end-to-end travel time.
 * `GRAB_THRESHOLD_ADC = 1200`, `GRAB_RELEASE_MS = 400`, `SETTLE_MS = 150`: grab detection; raise the threshold if coasting overshoot triggers false grabs.

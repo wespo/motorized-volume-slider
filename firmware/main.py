@@ -20,7 +20,7 @@ import machine
 from config import *
 from touch import Touch
 
-IDLE, MOVING, MANUAL = 0, 1, 2
+IDLE, MOVING, MANUAL, BRAKING = 0, 1, 2, 3
 
 adc = machine.ADC(PIN_POT_ADC)
 ain1 = machine.PWM(machine.Pin(PIN_AIN1), freq=PWM_FREQ, duty_u16=0)
@@ -63,10 +63,16 @@ def coast():
     ain2.duty_u16(0)
 
 
-def drive(pid_out):
+def brake():
+    """Both inputs high: motor terminals shorted -> strong dynamic braking."""
+    ain1.duty_u16(MAX_DUTY)
+    ain2.duty_u16(MAX_DUTY)
+
+
+def drive(pid_out, min_power=DEADBAND):
     """Slow-decay (brake) PWM. pid_out is signed %duty; magnitude is clamped
-    to [DEADBAND, 100] so the motor never stalls just short of the target."""
-    power = min(max(abs(pid_out), DEADBAND), 100)
+    to [min_power, 100] so the motor never stalls just short of the target."""
+    power = min(max(abs(pid_out), min_power), 100)
     off = MAX_DUTY - int(power * MAX_DUTY / 100)
     # DRV8833: IN1=1, IN2=PWM -> forward with brake on the PWM-high phase.
     if pid_out * MOTOR_DIRECTION > 0:
@@ -91,6 +97,9 @@ class Slider:
         self.motion_pos = self.pos
         self.motion_ms = now
         self.manual_by_touch = False
+        self.brake_until = now
+        self.boost = 0
+        self.settle_pending = False
         self.last_sent_vol = -1
         self.last_tx_ms = now
 
@@ -102,13 +111,14 @@ class Slider:
         debug("cmd %d from pos %d%%" % (vol, adc_to_vol(self.pos)))
         self.target = vol_to_adc(vol)
         self.integral = 0.0
+        self.boost = 0
         self.last_error = float(self.target - self.pos)  # no derivative kick
         self.move_start = now
         self.state = MOVING
 
     def stop(self, now, reason="arrived"):
         coast()
-        if self.state == MOVING:
+        if self.state in (MOVING, BRAKING):
             debug("%s at %d%% after %d ms" % (reason, adc_to_vol(self.pos), time.ticks_diff(now, self.move_start)))
         self.state = IDLE
         self.settle_until = time.ticks_add(now, SETTLE_MS)
@@ -137,6 +147,8 @@ class Slider:
         touched = touch.update() if touch else False
         if self.state == MOVING:
             self._moving(now, touched)
+        elif self.state == BRAKING:
+            self._braking(now, touched)
         elif self.state == MANUAL:
             self._manual(now, touched)
         else:
@@ -144,23 +156,47 @@ class Slider:
 
     def _moving(self, now, touched):
         error = self.target - self.pos
+        derivative = error - self.last_error  # -(fader speed), ADC counts per tick
+        self.last_error = error
         if touched:
             self.grab(now, by_touch=True, interrupted_move=True)  # yield immediately
-        elif abs(error) <= TOLERANCE_ADC:
-            self.stop(now)
         elif time.ticks_diff(now, self.move_start) > MOVE_TIMEOUT_MS:
             self.stop(now, reason="timeout (target %d%%, motor power?)" % adc_to_vol(self.target))
+        elif abs(error) <= TOLERANCE_ADC and abs(derivative) <= STOP_SPEED_ADC:
+            # In the window and nearly stopped: brake hard, then let go.
+            brake()
+            self.state = BRAKING
+            self.brake_until = time.ticks_add(now, BRAKE_MS)
         else:
+            # Still outside the window, or inside but moving too fast to stop.
+            # Breakaway boost: if driven but not moving (static friction),
+            # ramp the minimum power until it breaks free; reset once moving.
+            if abs(derivative) < STALL_SPEED_ADC:
+                self.boost = min(self.boost + BOOST_STEP, BOOST_MAX - DEADBAND)
+            else:
+                self.boost = 0
             self.integral = max(-15000.0, min(15000.0, self.integral + error))
-            derivative = error - self.last_error
-            self.last_error = error
-            drive(KP * error + KI * self.integral + KD * derivative)
+            drive(KP * error + KI * self.integral + KD * derivative, DEADBAND + self.boost)
+
+    def _braking(self, now, touched):
+        if touched:
+            self.grab(now, by_touch=True, interrupted_move=True)
+        elif time.ticks_diff(now, self.brake_until) >= 0:
+            if abs(self.target - self.pos) <= TOLERANCE_ADC:
+                self.stop(now)
+            else:
+                self.state = MOVING  # braked outside the window: keep correcting
+                self.last_error = float(self.target - self.pos)
 
     def _idle(self, now, touched):
         if touched:
             self.grab(now, by_touch=True)
         elif time.ticks_diff(self.settle_until, now) > 0:
             self.rest_pos = self.pos  # still coasting to a stop after a move
+            self.settle_pending = True
+        elif self.settle_pending:
+            self.settle_pending = False
+            debug("settled at %d%%" % adc_to_vol(self.pos))
         elif abs(self.pos - self.rest_pos) > GRAB_THRESHOLD_ADC:
             self.grab(now, by_touch=False)  # fallback: moved without a detected touch
 

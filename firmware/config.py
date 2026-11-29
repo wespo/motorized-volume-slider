@@ -17,7 +17,7 @@ TOUCH_ENABLED = True
 TOUCH_THRESHOLD_US = 40  # rise time above this = finger on the knob
 
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
-MOTOR_DIRECTION = 1
+MOTOR_DIRECTION = -1  # measured 2026-11-29: +drive moved the pot reading down
 
 # ---- Pot calibration (raw read_u16 values mapped to 0% and 100%) ----
 # Measured with bringup.py (2026-11-26): track ends read 3 and 65535, with
@@ -29,10 +29,15 @@ ADC_MAX = 65300
 # ---- Motion control ----
 KP = 0.008             # %duty per ADC count of error
 KI = 0.0002
-KD = 0.002
-DEADBAND = 12          # Minimum %duty that actually moves the fader (measure with bringup.py)
+KD = 0.012             # damping: starts braking ~20% out at full speed (was 0.002: overshot)
+DEADBAND = 15          # %duty; fader starts moving at ~12% (bringup 2026-11-29)
 TOLERANCE_ADC = 600    # "Arrived" window, ~1% of full scale
-MOVE_TIMEOUT_MS = 1500 # Give up and coast if a move takes longer (stall protection)
+MOVE_TIMEOUT_MS = 1500 # Give up and coast if a move takes longer (full travel measured ~150 ms)
+STOP_SPEED_ADC = 200   # "Arrived" also requires speed below this (counts per ~12 ms tick)
+BRAKE_MS = 40          # Short-brake time on arrival before coasting
+STALL_SPEED_ADC = 40   # Driven but slower than this (counts per tick) = stuck on static friction
+BOOST_STEP = 2         # Breakaway boost: +%duty per stuck tick...
+BOOST_MAX = 50         # ...up to this total minimum power
 
 # ---- Manual-grab detection ----
 GRAB_THRESHOLD_ADC = 1200  # Movement from rest that counts as a hand on the knob
