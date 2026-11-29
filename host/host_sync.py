@@ -82,6 +82,8 @@ def reader(ser, sync, stop, verbose):
                 line = raw.decode("utf-8", "replace").strip()
                 if line.isdigit():
                     sync.on_slider(max(0, min(100, int(line))))
+                elif line.startswith(">>>"):
+                    print("WARNING: Pico is at the REPL prompt, not running main.py. Restart host_sync.")
                 elif line and verbose:
                     print(f"pico: {line}")
     except (serial.SerialException, OSError):
@@ -90,9 +92,32 @@ def reader(ser, sync, stop, verbose):
         stop.set()
 
 
+def start_firmware(ser, timeout_s=3.0):
+    """(Re)start main.py, whatever state the board was left in.
+
+    Tools like MicroPico and mpremote leave the board at the REPL, where it
+    just echoes our numbers back. Ctrl-C stops any running program, Ctrl-B
+    leaves raw REPL mode, Ctrl-D soft-reboots, which runs main.py.
+    """
+    ser.write(b"\x03")
+    time.sleep(0.2)
+    ser.write(b"\x02\x04")
+    end = time.monotonic() + timeout_s
+    buf = b""
+    while time.monotonic() < end:
+        buf += ser.read(ser.in_waiting or 1)
+        if b"#ready" in buf:
+            return True
+    return False
+
+
 def run_session(port, audio, verbose):
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         print(f"Connected to Pico on {port}")
+        if start_firmware(ser):
+            print("Firmware running.")
+        else:
+            print("WARNING: no '#ready' from the Pico. Is the slider firmware (main.py) on the board?")
 
         def send(vol):
             if verbose:
