@@ -81,6 +81,8 @@ def reader(ser, sync, stop, verbose):
                 raw, buf = buf.split(b"\n", 1)
                 line = raw.decode("utf-8", "replace").strip()
                 if line.isdigit():
+                    if verbose:
+                        print(f"<- slider {line}")
                     sync.on_slider(max(0, min(100, int(line))))
                 elif line.startswith(">>>"):
                     print("WARNING: Pico is at the REPL prompt, not running main.py. Restart host_sync.")

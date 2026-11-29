@@ -26,7 +26,7 @@ adc = machine.ADC(PIN_POT_ADC)
 ain1 = machine.PWM(machine.Pin(PIN_AIN1), freq=PWM_FREQ, duty_u16=0)
 ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
 nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
-touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US) if TOUCH_ENABLED else None
+touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US, on_count=2) if TOUCH_ENABLED else None
 
 # Pico W boards: WL_GPIO1 high puts the SMPS in PWM mode instead of power-save.
 # Measured ~40% lower ADC noise on the pot.
@@ -201,6 +201,11 @@ class Slider:
             self.grab(now, by_touch=False)  # fallback: moved without a detected touch
 
     def _manual(self, now, touched):
+        if touched and not self.manual_by_touch:
+            # A fast grab trips the movement check before touch debounce
+            # confirms; once it does, release on lift-off instead of stillness.
+            self.manual_by_touch = True
+            debug("grab confirmed by touch")
         if abs(self.pos - self.motion_pos) > MOVE_NOISE_ADC:
             self.motion_pos = self.pos
             self.motion_ms = now
