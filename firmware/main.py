@@ -53,6 +53,11 @@ def vol_to_adc(vol):
     return ADC_MIN + (vol * ADC_SPAN) // 100
 
 
+def debug(msg):
+    if DEBUG:
+        print("#" + msg)  # '#' lines are ignored by the host
+
+
 def coast():
     ain1.duty_u16(0)
     ain2.duty_u16(0)
@@ -92,21 +97,26 @@ class Slider:
     # ---- transitions ----
     def command(self, vol, now):
         if self.state == MANUAL:
+            debug("cmd %d ignored (manual)" % vol)
             return  # the user's hand wins; the host stops sending while we stream
+        debug("cmd %d from pos %d%%" % (vol, adc_to_vol(self.pos)))
         self.target = vol_to_adc(vol)
         self.integral = 0.0
         self.last_error = float(self.target - self.pos)  # no derivative kick
         self.move_start = now
         self.state = MOVING
 
-    def stop(self, now):
+    def stop(self, now, reason="arrived"):
         coast()
+        if self.state == MOVING:
+            debug("%s at %d%% after %d ms" % (reason, adc_to_vol(self.pos), time.ticks_diff(now, self.move_start)))
         self.state = IDLE
         self.settle_until = time.ticks_add(now, SETTLE_MS)
         self.rest_pos = self.pos
 
     def grab(self, now, by_touch, interrupted_move=False):
         coast()
+        debug("grab (%s) at %d%%" % ("touch" if by_touch else "moved", adc_to_vol(self.pos)))
         self.state = MANUAL
         self.manual_by_touch = by_touch
         self.motion_pos = self.pos
@@ -139,8 +149,7 @@ class Slider:
         elif abs(error) <= TOLERANCE_ADC:
             self.stop(now)
         elif time.ticks_diff(now, self.move_start) > MOVE_TIMEOUT_MS:
-            self.stop(now)
-            print("#timeout target=%d pos=%d" % (self.target, self.pos))
+            self.stop(now, reason="timeout (target %d%%, motor power?)" % adc_to_vol(self.target))
         else:
             self.integral = max(-15000.0, min(15000.0, self.integral + error))
             derivative = error - self.last_error
@@ -165,6 +174,7 @@ class Slider:
             released = time.ticks_diff(now, self.motion_ms) > GRAB_RELEASE_MS
         if released:
             self._report(now, force=True)  # make sure the final position is sent
+            debug("release at %d%%" % adc_to_vol(self.pos))
             self.state = IDLE
             self.rest_pos = self.pos
             self.settle_until = now

@@ -1,6 +1,8 @@
 # Shared hardware configuration for main.py and bringup.py.
 # Fader: PROFADER MVA4-1101 (UNC-B10K-10V): 10k linear track, 10 V motor.
 
+DEBUG = True  # print '#...' state-change diagnostics over serial (host ignores them)
+
 # ---- Pins (GPIO numbers, physical pin in comments) ----
 PIN_POT_ADC = 26   # GP26 / ADC0, pin 31. Track ends to 3V3(OUT) pin 36 and AGND pin 33.
 PIN_AIN1 = 16      # GP16, pin 21 -> DRV8833 AIN1
@@ -10,8 +12,9 @@ PWM_FREQ = 20000   # 20 kHz: above hearing, below DRV8833's 250 kHz limit
 
 # Touch sense: fader T --[10k]-- GP19 (pin 25) --[1M]-- 3V3(OUT) (pin 36)
 PIN_TOUCH = 19
-TOUCH_ENABLED = False   # set True once TOUCH_THRESHOLD_US is calibrated with bringup.py
-TOUCH_THRESHOLD_US = 0  # rise time above this = finger on the knob
+# Measured 2026-11-29: untouched 16-20 us, touched 60-128 us (median ~85).
+TOUCH_ENABLED = True
+TOUCH_THRESHOLD_US = 40  # rise time above this = finger on the knob
 
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
 MOTOR_DIRECTION = 1
