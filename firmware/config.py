@@ -12,9 +12,10 @@ PWM_FREQ = 20000   # 20 kHz: above hearing, below DRV8833's 250 kHz limit
 
 # Touch sense: fader T --[10k]-- GP19 (pin 25) --[1M]-- 3V3(OUT) (pin 36)
 PIN_TOUCH = 19
-# Measured 2026-11-29: untouched 16-20 us, touched 60-128 us (median ~85).
+# Measured 2026-12-12 (perfboard + conductive PLA knob, ~900 ohm to shaft):
+# untouched 15-17 us, firm grip 67-114 us, light fingertip 40-71 us.
 TOUCH_ENABLED = True
-TOUCH_THRESHOLD_US = 40  # rise time above this = finger on the knob
+TOUCH_THRESHOLD_US = 28  # rise time above this = finger on the knob (was 40: light touches hit the edge)
 
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
 MOTOR_DIRECTION = -1  # measured 2026-11-29: +drive moved the pot reading down
