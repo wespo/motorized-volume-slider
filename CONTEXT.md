@@ -4,7 +4,7 @@
 * **Goal:** A bi-directional, motorized desktop volume slider that stays synchronized with the host OS master volume.
 * **Why USB Serial (CDC) instead of HID:** HID Consumer Control (`0xE9`/`0xEA`) only sends relative volume steps and gives no host-to-device feedback. Absolute positioning plus motor sync needs a bi-directional channel, so the Pico speaks newline-delimited ASCII over USB CDC to a small host daemon.
 * **Hosts:** macOS (CoreAudio via `ctypes`) and Linux (PulseAudio / PipeWire via `pulsectl`, untested). Windows is out of scope.
-* **MCU:** Raspberry Pi Pico 2 W (RP2350) running MicroPython 1.29.
+* **MCU:** Raspberry Pi Pico 2 W (RP2350) running MicroPython 1.29. Also runs on Pico 2, Pico W and Pico (same pinout; `firmware/board.py` handles the SMPS mode pin: `WL_GPIO1` on W boards, GP23 otherwise). Recalibrate pot/touch and re-run the step test after a board swap.
 * **Fader:** PROFADER MVA4-1101, labeled `UNC-B10K-10V` — 10 kΩ **linear (B)** track, **10 V** motor, touch-sense terminal labeled `T`.
 * **Motor driver:** TI DRV8833 dual H-bridge breakout, powered from an external supply.
 
@@ -14,6 +14,7 @@
 * `firmware/` — uploaded to the Pico by MicroPico (`micropico.syncFolder`).
   * `main.py` — runs at boot: ADC sampling, PID, DRV8833 slow-decay PWM, grab detection, serial I/O.
   * `config.py` — pins, calibration, and tuning constants shared by both scripts.
+  * `board.py` — board differences (Pico / Pico W / Pico 2 / Pico 2 W).
   * `touch.py` — capacitive touch sense on the fader's `T` terminal (RC rise-time).
   * `bringup.py` — hardware bring-up: pot and touch calibration, motor direction, deadband sweep, touch noise under drive.
 * `host/` — uv project for the host daemon.

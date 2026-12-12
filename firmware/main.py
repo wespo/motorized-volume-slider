@@ -19,6 +19,7 @@ import select
 import machine
 from config import *
 from touch import Touch
+import board
 
 IDLE, MOVING, MANUAL, BRAKING = 0, 1, 2, 3
 
@@ -28,9 +29,7 @@ ain2 = machine.PWM(machine.Pin(PIN_AIN2), freq=PWM_FREQ, duty_u16=0)
 nsleep = machine.Pin(PIN_NSLEEP, machine.Pin.OUT, value=0)
 touch = Touch(PIN_TOUCH, TOUCH_THRESHOLD_US, on_count=2) if TOUCH_ENABLED else None
 
-# Pico W boards: WL_GPIO1 high puts the SMPS in PWM mode instead of power-save.
-# Measured ~40% lower ADC noise on the pot.
-machine.Pin("WL_GPIO1", machine.Pin.OUT, value=1)
+board.smps_low_noise()  # ~40% lower pot ADC noise; works on W and non-W boards
 
 MAX_DUTY = 65535
 ADC_SPAN = max(1, ADC_MAX - ADC_MIN)
@@ -245,6 +244,7 @@ def main():
     rx = ""
     slider = Slider()
     nsleep.value(1)
+    debug("board: " + board.name())
     print("#ready")
 
     while True:
