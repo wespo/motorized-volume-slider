@@ -12,10 +12,30 @@ PWM_FREQ = 20000   # 20 kHz: above hearing, below DRV8833's 250 kHz limit
 
 # Touch sense: fader T --[10k]-- GP19 (pin 25) --[1M]-- 3V3(OUT) (pin 36)
 PIN_TOUCH = 19
-# Measured 2026-12-12 (perfboard + conductive PLA knob, ~900 ohm to shaft):
-# untouched 15-17 us, firm grip 67-114 us, light fingertip 40-71 us.
 TOUCH_ENABLED = True
-TOUCH_THRESHOLD_US = 28  # rise time above this = finger on the knob (was 40: light touches hit the edge)
+# Rise time above the threshold = finger on the knob. It differs per board
+# (pin input characteristics and motor-noise pickup), so pick by board name.
+# Measured 2026-12-12 on the perfboard with the conductive PLA knob:
+#   Pico 2 W: untouched 15-17, motor noise <=18, light touch 40-71, grip 67-114 us
+#   Pico 2:   untouched 11-14, motor noise <=14, light touch 14-64, grip 180-515 us
+_TOUCH_THRESHOLDS_US = {
+    "Raspberry Pi Pico 2 W": 28,
+    "Raspberry Pi Pico2": 20,
+}
+_TOUCH_THRESHOLD_DEFAULT_US = 28  # unmeasured boards: re-run bringup.py's touch test
+
+
+def _board_value(table, default):
+    import sys
+    name = sys.implementation._machine
+    # Longest matching prefix wins ("Pico 2 W" before a hypothetical "Pico 2").
+    for key in sorted(table, key=len, reverse=True):
+        if name.startswith(key):
+            return table[key]
+    return default
+
+
+TOUCH_THRESHOLD_US = _board_value(_TOUCH_THRESHOLDS_US, _TOUCH_THRESHOLD_DEFAULT_US)
 
 # Set to -1 if the motor drives away from the target (or swap AOUT1/AOUT2).
 MOTOR_DIRECTION = -1  # measured 2026-11-29: +drive moved the pot reading down
