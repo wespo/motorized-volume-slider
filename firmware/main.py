@@ -43,12 +43,19 @@ def read_pos(samples=8):
     return total // samples
 
 
+def adc_to_vol_exact(pos):
+    """Unrounded, unclamped volume for a pot reading."""
+    vol = (pos - ADC_MIN) * 100 / ADC_SPAN
+    return 100 - vol if FADER_REVERSED else vol
+
+
 def adc_to_vol(pos):
-    vol = round((pos - ADC_MIN) * 100 / ADC_SPAN)
-    return max(0, min(100, vol))
+    return max(0, min(100, round(adc_to_vol_exact(pos))))
 
 
 def vol_to_adc(vol):
+    if FADER_REVERSED:
+        vol = 100 - vol
     return ADC_MIN + (vol * ADC_SPAN) // 100
 
 
@@ -229,7 +236,7 @@ class Slider:
         if self.last_sent_vol >= 0:
             # Hysteresis: a fader resting on a 21/22 boundary must not flicker.
             # Require moving past the midpoint by VOL_HYSTERESIS percent.
-            exact = (self.pos - ADC_MIN) * 100 / ADC_SPAN
+            exact = adc_to_vol_exact(self.pos)
             if 0 < vol < 100 and abs(exact - self.last_sent_vol) < 0.5 + VOL_HYSTERESIS:
                 return
         if force or time.ticks_diff(now, self.last_tx_ms) >= TX_INTERVAL_MS:

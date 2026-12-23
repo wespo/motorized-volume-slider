@@ -47,6 +47,11 @@ MOTOR_DIRECTION = -1  # measured 2026-11-29: +drive moved the pot reading down
 ADC_MIN = 200
 ADC_MAX = 65300
 
+# True: 0% and 100% swap ends (for how the fader sits in the enclosure).
+# Only the volume mapping flips; MOTOR_DIRECTION is relative to the pot, so
+# leave it alone when changing this.
+FADER_REVERSED = True
+
 # ---- Motion control ----
 KP = 0.008             # %duty per ADC count of error
 KI = 0.0002

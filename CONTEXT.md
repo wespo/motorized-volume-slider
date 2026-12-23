@@ -30,9 +30,9 @@
 ### Slide Potentiometer (Linear Track)
 | Potentiometer Pin | Pico 2 W Pin | Physical Pin | Notes |
 | :--- | :--- | :--- | :--- |
-| **Track End 1 (100%)** | `3V3(OUT)` | Pin 36 | **3.3 V max.** Never connect to 5 V or VM. |
+| **Track End 1 (100%; 0% if `FADER_REVERSED`)** | `3V3(OUT)` | Pin 36 | **3.3 V max.** Never connect to 5 V or VM. |
 | **Wiper (Signal)** | `GP26` (`ADC0`) | Pin 31 | `read_u16()` scaled 0–65535 (12-bit ADC). |
-| **Track End 2 (0%)** | `AGND` | Pin 33 | Analog ground reference. |
+| **Track End 2 (0%; 100% if `FADER_REVERSED`)** | `AGND` | Pin 33 | Analog ground reference. |
 
 ### Touch Sense (fader `T` terminal → metal knob/shaft)
 | Connection | Pico 2 W Pin | Physical Pin | Notes |
@@ -67,7 +67,7 @@ Measured as RC rise time (`firmware/touch.py`): ~20 µs untouched, roughly 100 �
 * **BRAKING** — both DRV8833 inputs high (motor shorted) for `BRAKE_MS`, then coast → **IDLE**; if the brake left it outside the window, back to **MOVING**. Without this, fast moves coasted up to 10% past the target.
 * **MANUAL** — motor coasting, positions streamed to the host. Entered by touch: ends when the touch is released (a touch without movement sends nothing). Entered by movement: ends after `GRAB_RELEASE_MS` without movement. Host commands are ignored in this state.
 * A `try/finally` coasts the motor and sleeps the driver whenever the program stops (Ctrl-C, MicroPico Stop, crash).
-* Volume maps linearly between calibrated `ADC_MIN` and `ADC_MAX`.
+* Volume maps linearly between calibrated `ADC_MIN` and `ADC_MAX`; `FADER_REVERSED = True` swaps which end is 100% (the PID works in raw ADC counts, so `MOTOR_DIRECTION` is unaffected).
 
 ### DRV8833 Slow-Decay (Brake) PWM
 * Forward: `AIN1 = 1`, `AIN2 = PWM(65535 − speed)`; reverse mirrors it. The PWM-high phase is brake (both high), giving crisp stops.
